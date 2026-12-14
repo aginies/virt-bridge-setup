@@ -108,6 +108,11 @@ The `add` command creates a new bridge connection.
 | `--fdelay` | Sets the STP forward delay in seconds (0-30). | `None` |
 | `--vlan-filtering` | Enables or disables VLAN filtering on the bridge. | `no` |
 | `-vdp`, `--vlan-default-pvid` | Sets the default Port VLAN ID (1-4094) for the bridge port itself. | `None` |
+| `--ipv4-method` | IPv4 method: `auto` (DHCP) or `disabled`. | `auto` |
+| `--ipv6-method` | IPv6 method: `auto`, `manual` (static) or `disabled`. | `auto` |
+| `--ipv6-address` | Static IPv6 address `ADDR[/PREFIX]` (prefix defaults to 64). Requires `--ipv6-method manual`. | `None` |
+| `--ipv6-gateway` | IPv6 default gateway. Requires `--ipv6-method manual`. | `None` |
+| `--ipv6-dns` | IPv6 DNS server(s), comma separated. Requires `--ipv6-method manual`. | `None` |
 
 ### Interactive Mode
 
@@ -241,6 +246,14 @@ no   yes
 # virt-bridge-setup.py add -cn my-custom-bridge -bn br1 --stp no
 ```
 
+**Create a bridge with static IPv6 and IPv4 disabled:**
+
+```bash
+# virt-bridge-setup.py add --ipv4-method disabled --ipv6-method manual \
+    --ipv6-address 2001:db8::10/64 --ipv6-gateway 2001:db8::1 \
+    --ipv6-dns 2001:db8::53,2001:db8::54
+```
+
 **Show all bridges:**
 
 ```bash
@@ -255,7 +268,7 @@ no   yes
 
 ## Limitations
 
-- Tested only on IPv4 network
+- Static IPv6 is supported, static IPv4 is not yet (IPv4 is `auto` or `disabled`).
 - This is a simple script not intended for complex network scenarios (vlan etc...); manual bridge setup is recommended for intricate configurations.
 - The script should be run locally (not remotely) immediately after installation and before any custom network configurations.
 

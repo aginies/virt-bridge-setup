@@ -12,6 +12,7 @@ import argparse
 import sys
 import uuid
 import logging
+import ipaddress
 import socket
 import struct
 import readline
@@ -27,6 +28,7 @@ DBUS_PROPERTIES_INTERFACE = 'org.freedesktop.DBus.Properties'
 DBUS_SETTINGS_INTERFACE = 'org.freedesktop.NetworkManager.Settings'
 DBUS_DEVICE_INTERFACE = 'org.freedesktop.NetworkManager.Device'
 DBUS_IP4CONFIG_INTERFACE = 'org.freedesktop.NetworkManager.IP4Config'
+DBUS_IP6CONFIG_INTERFACE = 'org.freedesktop.NetworkManager.IP6Config'
 DBUS_SETTINGS_CONNECTION_INTERFACE = 'org.freedesktop.NetworkManager.Settings.Connection'
 DBUS_ACTIVE_CONNECTION_INTERFACE = 'org.freedesktop.NetworkManager.Connection.Active'
 
@@ -191,6 +193,25 @@ class NMManager:
             'dns': [str(d) for d in ipv4_config.get('dns', [])]
         }
 
+    @staticmethod
+    def _extract_ipv6_config(config: Dict[str, Any]) -> Dict[str, Any]:
+        """Extracts IPv6 configuration from a connection configuration."""
+        ipv6_config = config.get('ipv6', {})
+        addresses = [f"{a['address']}/{a['prefix']}"
+                     for a in ipv6_config.get('address-data', [])]
+        dns = []
+        for d in ipv6_config.get('dns', []):
+            try:
+                dns.append(str(ipaddress.IPv6Address(bytes(bytearray(d)))))
+            except ValueError:
+                dns.append(str(d))
+        return {
+            'method': ipv6_config.get('method', 'disabled'),
+            'addresses': addresses,
+            'gateway': ipv6_config.get('gateway', None),
+            'dns': dns
+        }
+
     def find_existing_bridges(self) -> List[Dict[str, Any]]:
         """
         Finds all existing NetworkManager connections of type 'bridge'.
@@ -226,6 +247,7 @@ class NMManager:
                 'interface-name': config.get('connection', {}).get('interface-name', 'N/A'),
                 'slaves': slaves_by_master_uuid.get(config.get('connection', {}).get('uuid'), []),
                 'ipv4': self._extract_ipv4_config(config),
+                'ipv6': self._extract_ipv6_config(config),
                 'bridge_settings': self._extract_bridge_settings(config),
             }
             for config in all_connections_config
@@ -273,8 +295,65 @@ class NMManager:
             print(f"  |  |- Gateway: {ipv4['gateway'] or '(Not set)'}")
             print(f"  |  |- DNS:     {', '.join(ipv4['dns']) or '(Not set)'}")
 
+            ipv6 = bridge['ipv6']
+            live_config6 = self._get_active_network_config6(bridge['interface-name'])
+            if live_config6:
+                ipv6.update(live_config6)
+
+            print(f"  |- IPv6 Config:  ({ipv6['method']})")
+            print(f"  |  |- Address: {', '.join(ipv6['addresses']) or '(Not set)'}")
+            print(f"  |  |- Gateway: {ipv6['gateway'] or '(Not set)'}")
+            print(f"  |  |- DNS:     {', '.join(ipv6['dns']) or '(Not set)'}")
+
             if i < count - 1:
                 print("")
+
+    @staticmethod
+    def _create_ip_settings(config: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+        """
+        Builds the 'ipv4' and 'ipv6' setting dictionaries from the user options.
+        Exits on invalid values.
+        """
+        ipv4_method = config.get('ipv4_method') or 'auto'
+        ipv6_method = config.get('ipv6_method') or 'auto'
+        ipv6_address = config.get('ipv6_address')
+        ipv6_gateway = config.get('ipv6_gateway')
+        ipv6_dns = config.get('ipv6_dns') or []
+        if isinstance(ipv6_dns, str):
+            ipv6_dns = [d for d in ipv6_dns.replace(',', ' ').split() if d]
+
+        ipv4 = {'method': dbus.String(ipv4_method)}
+        ipv6: Dict[str, Any] = {'method': dbus.String(ipv6_method)}
+
+        if ipv6_method != 'manual':
+            if ipv6_address or ipv6_gateway or ipv6_dns:
+                logging.error("Error: IPv6 address, gateway and DNS require "
+                              "--ipv6-method manual.")
+                sys.exit(1)
+            return {'ipv4': ipv4, 'ipv6': ipv6}
+
+        if not ipv6_address:
+            logging.error("Error: --ipv6-method manual requires --ipv6-address.")
+            sys.exit(1)
+
+        try:
+            iface = ipaddress.IPv6Interface(
+                ipv6_address if '/' in ipv6_address else f"{ipv6_address}/64")
+            ipv6['address-data'] = dbus.Array([dbus.Dictionary({
+                'address': dbus.String(str(iface.ip)),
+                'prefix': dbus.UInt32(iface.network.prefixlen),
+            }, signature='sv')], signature='a{sv}')
+            if ipv6_gateway:
+                ipv6['gateway'] = dbus.String(str(ipaddress.IPv6Address(ipv6_gateway)))
+            if ipv6_dns:
+                ipv6['dns'] = dbus.Array(
+                    [dbus.ByteArray(ipaddress.IPv6Address(d).packed) for d in ipv6_dns],
+                    signature='ay')
+        except ValueError as err:
+            logging.error("Error: invalid IPv6 value: %s", err)
+            sys.exit(1)
+
+        return {'ipv4': ipv4, 'ipv6': ipv6}
 
     # pylint: disable=too-many-locals
     def _create_bridge_settings(self, config: Dict[str, Any], bridge_uuid: str) -> Dict[str, Any]:
@@ -300,9 +379,8 @@ class NMManager:
                 'interface-name': dbus.String(bridge_ifname),
             },
             'bridge': {},
-            'ipv4': {'method': dbus.String('auto')},
-            'ipv6': {'method': dbus.String('auto')},
         }
+        bridge_settings.update(self._create_ip_settings(config))
 
         if stp:
             bridge_settings['bridge']['stp'] = dbus.Boolean(stp.lower() == 'yes')
@@ -447,6 +525,37 @@ class NMManager:
             return {
                 'addresses': addresses,
                 'gateway': gateway,
+                'dns': dns
+            }
+        except dbus.exceptions.DBusException:
+            return None
+
+    def _get_active_network_config6(self, interface_name: str) -> Optional[Dict[str, Any]]:
+        """
+        For a given interface name, returns its live IPv6 config (addresses, gateway, DNS).
+        """
+        logging.debug("_get_active_network_config6 %s", interface_name)
+        if not interface_name:
+            return None
+        try:
+            dev_path = self.nm_interface.GetDeviceByIpIface(interface_name)
+            dev_proxy = self.bus.get_object(DBUS_SERVICE, dev_path)
+            prop_interface = dbus.Interface(dev_proxy, DBUS_PROPERTIES_INTERFACE)
+            ip6_config_path = prop_interface.Get(DBUS_DEVICE_INTERFACE, 'Ip6Config')
+            if ip6_config_path == "/":
+                return None
+
+            ip6_proxy = self.bus.get_object(DBUS_SERVICE, ip6_config_path)
+            ip6_props = dbus.Interface(ip6_proxy, DBUS_PROPERTIES_INTERFACE).GetAll(
+                DBUS_IP6CONFIG_INTERFACE)
+
+            addresses = [f"{a['address']}/{int(a['prefix'])}"
+                         for a in ip6_props.get('AddressData', [])]
+            dns = [socket.inet_ntop(socket.AF_INET6, bytes(bytearray(d)))
+                   for d in ip6_props.get('Nameservers', [])]
+            return {
+                'addresses': addresses,
+                'gateway': str(ip6_props.get('Gateway', '')) or None,
                 'dns': dns
             }
         except dbus.exceptions.DBusException:
@@ -797,6 +906,7 @@ class CommandHandler:
                             default='no', dest='vlan_filtering', help=help_data['vlan_filtering'])
         parser.add_argument('--vlan-default-pvid', type=int, default=None,
                     dest='vlan_default_pvid', help=help_data['vlan_default_pvid'])
+        add_ip_arguments(parser)
         try:
             args = parser.parse_args(arg_string.split())
             args.force = True # In interactive mode, we always force add
@@ -885,6 +995,21 @@ class InteractiveShell(cmd.Cmd):
         clone_mac_input = get_input("Clone MAC address from slave (yes/no)", "yes").lower()
         clone_mac = clone_mac_input == 'yes'
 
+        def get_choice(prompt_text, choices, default):
+            while True:
+                value = get_input(f"{prompt_text} ({'/'.join(choices)})", default).lower()
+                if value in choices:
+                    return value
+                print("Invalid choice. Please try again.")
+
+        ipv4_method = get_choice("IPv4 method", ['auto', 'disabled'], 'auto')
+        ipv6_method = get_choice("IPv6 method", ['auto', 'manual', 'disabled'], 'auto')
+        ipv6_address = ipv6_gateway = ipv6_dns = None
+        if ipv6_method == 'manual':
+            ipv6_address = get_input("IPv6 address (ADDR[/PREFIX])")
+            ipv6_gateway = get_input("IPv6 gateway (optional)")
+            ipv6_dns = get_input("IPv6 DNS servers, comma separated (optional)")
+
         args = argparse.Namespace(
             command='add',
             conn_name=conn_name,
@@ -898,7 +1023,12 @@ class InteractiveShell(cmd.Cmd):
             stp_priority=None,
             multicast_snooping='yes',
             vlan_filtering='no',
-            vlan_default_pvid=None
+            vlan_default_pvid=None,
+            ipv4_method=ipv4_method,
+            ipv6_method=ipv6_method,
+            ipv6_address=ipv6_address,
+            ipv6_gateway=ipv6_gateway,
+            ipv6_dns=ipv6_dns
         )
 
         print("\n--- Configuration Summary ---")
@@ -907,6 +1037,12 @@ class InteractiveShell(cmd.Cmd):
         print(f"  Slave Interface: {args.slave_interface}")
         print(f"  Clone MAC: {'Yes' if args.clone_mac else 'No'}")
         print(f"  STP Enabled: {args.stp.capitalize()}")
+        print(f"  IPv4 Method: {args.ipv4_method}")
+        print(f"  IPv6 Method: {args.ipv6_method}")
+        if args.ipv6_method == 'manual':
+            print(f"  IPv6 Address: {args.ipv6_address}")
+            print(f"  IPv6 Gateway: {args.ipv6_gateway or '(none)'}")
+            print(f"  IPv6 DNS: {args.ipv6_dns or '(none)'}")
 
         confirm = get_input("\nProceed with creating the bridge? (yes/no)", "yes").lower()
         if confirm == 'yes':
@@ -925,11 +1061,16 @@ class InteractiveShell(cmd.Cmd):
             return [c for c in candidates if c.startswith(text)]
         if last_full_word in [ '--stp', '--multicast-snooping', '--vlan-filtering']:
             return [s for s in ['yes', 'no'] if s.startswith(text)]
+        if last_full_word == '--ipv4-method':
+            return [s for s in ['auto', 'disabled'] if s.startswith(text)]
+        if last_full_word == '--ipv6-method':
+            return [s for s in ['auto', 'manual', 'disabled'] if s.startswith(text)]
 
         options = [
             '--conn-name', '--bridge-ifname', '--slave-interface', '--stp',
             '--fdelay', '--stp-priority', '--no-clone-mac', '--multicast-snooping',
-            '--vlan-filtering', '--vlan-default-pvid'
+            '--vlan-filtering', '--vlan-default-pvid', '--ipv4-method',
+            '--ipv6-method', '--ipv6-address', '--ipv6-gateway', '--ipv6-dns'
         ]
         return [opt for opt in options if opt.startswith(text)]
 
@@ -1104,7 +1245,26 @@ help_data = {
     'fdelay': 'Sets the STP forward delay in seconds (0-30).',
     'vlan_filtering': 'Enables or disables VLAN filtering on the bridge. Default: no',
     'vlan_default_pvid': 'Sets the default Port VLAN ID (1-4094) for the bridge port itself.',
+    'ipv4_method': 'IPv4 method: auto (DHCP) or disabled. Default: auto.',
+    'ipv6_method': 'IPv6 method: auto, manual (static) or disabled. Default: auto.',
+    'ipv6_address': 'Static IPv6 address, ADDR[/PREFIX] (prefix defaults to 64). '
+                    'Requires --ipv6-method manual.',
+    'ipv6_gateway': 'IPv6 default gateway. Requires --ipv6-method manual.',
+    'ipv6_dns': 'IPv6 DNS server(s), comma separated. Requires --ipv6-method manual.',
 }
+
+def add_ip_arguments(parser: argparse.ArgumentParser) -> None:
+    """ Adds the IPv4/IPv6 options to an 'add' parser """
+    parser.add_argument('--ipv4-method', choices=['auto', 'disabled'], default='auto',
+                        dest='ipv4_method', help=help_data['ipv4_method'])
+    parser.add_argument('--ipv6-method', choices=['auto', 'manual', 'disabled'],
+                        default='auto', dest='ipv6_method', help=help_data['ipv6_method'])
+    parser.add_argument('--ipv6-address', dest='ipv6_address', default=None,
+                        help=help_data['ipv6_address'])
+    parser.add_argument('--ipv6-gateway', dest='ipv6_gateway', default=None,
+                        help=help_data['ipv6_gateway'])
+    parser.add_argument('--ipv6-dns', dest='ipv6_dns', default=None,
+                        help=help_data['ipv6_dns'])
 
 def main():
     """ The main function """
@@ -1186,6 +1346,7 @@ def main():
         dest='vlan_default_pvid',
         help=help_data['vlan_default_pvid']
     )
+    add_ip_arguments(parser_add_bridge)
     subparsers.add_parser('dev', help='Show all available network devices.')
     subparsers.add_parser('conn', help='Show all connections.')
     subparsers.add_parser('showb', help='Show all current bridges.')
